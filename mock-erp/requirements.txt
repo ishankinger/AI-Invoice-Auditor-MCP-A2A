@@ -1,0 +1,4 @@
+SQLAlchemy==2.0.41
+psycopg[binary]==3.2.9
+fastapi
+uvicorn

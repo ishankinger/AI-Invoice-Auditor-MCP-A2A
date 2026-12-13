@@ -1,0 +1,350 @@
+name: ai-invoice-auditor
+
+x-agent-base: &agent-base
+  image: ai-invoice-auditor-agent:1.0
+  pull_policy: never
+  env_file: .env
+  user: "${APP_UID:-1004}:${APP_GID:-1005}"
+  environment:
+    DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    CHECKPOINT_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+    MOCK_ERP_BASE_URL: http://mock-erp:8000
+    QDRANT_URL: http://qdrant:6333
+    REDIS_URL: redis://redis:6379/0
+    INCOMING_DIR: /data/incoming
+    OUTPUT_DIR: /data/output
+    REPORTS_DIR: /data/reports
+    RULES_FILE: /config/rules.yaml
+    PERSONAS_FILE: /config/personas.yaml
+    RAI_POLICY_FILE: /config/rai_policy.yaml
+    REPROCESS_EXISTING: ${REPROCESS_EXISTING:-false}
+  volumes:
+    - ./config:/config:ro
+  restart: unless-stopped
+
+x-healthcheck-defaults: &healthcheck-defaults
+  interval: 10s
+  timeout: 3s
+  retries: 10
+  start_period: 20s
+
+x-mcp-server: &mcp-server
+  <<: *agent-base
+  networks: [mcp-net, invoice-net]
+  depends_on:
+    agent-migrate:
+      condition: service_completed_successfully
+
+x-a2a-agent: &a2a-agent
+  <<: *agent-base
+  networks: [agent-net, mcp-net]
+
+services:
+
+  postgres:
+    image: postgres:16.10
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:? Set POSTGRES_PASSWORD in .env}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./mock-erp/app/erp_schema.sql:/docker-entrypoint-initdb.d/10-erp-schema.sql:ro
+      - ./agent/app/audit_schema.sql:/docker-entrypoint-initdb.d/20-audit-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+    networks: [invoice-net]
+
+  qdrant:
+    image: qdrant/qdrant:v1.15.3
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/6333'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+    networks: [invoice-net]
+
+  redis:
+    image: redis:7.4.2-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    networks: [invoice-net]
+
+  mock-erp:
+    image: ai-invoice-auditor-mock-erp:1.0
+    build:
+      context: ./mock-erp
+      dockerfile: Dockerfile
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      DB_SCHEMA: erp
+    ports:
+      - "8001:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    networks: [invoice-net]
+
+  agent-migrate:
+    <<: *agent-base
+    container_name: agent-migrate
+    pull_policy: missing
+    build:
+      context: ./agent
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.migrate"]
+    restart: "no"
+    networks: [invoice-net]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  extraction-mcp:
+    <<: *mcp-server
+    container_name: extraction-mcp
+    command: ["python", "-m", "app.extraction_agent.extractor_server"]
+    volumes:
+      - ./config:/config:ro
+      - ./data/incoming:/data/incoming:ro
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9101/health', timeout=2)"]
+
+  translation-mcp:
+    <<: *mcp-server
+    container_name: translation-mcp
+    command: ["python", "-m", "app.translation_agent.translator_server"]
+    depends_on:
+      agent-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9102/health', timeout=2)"]
+
+  validation-mcp:
+    <<: *mcp-server
+    container_name: validation-mcp
+    command: ["python", "-m", "app.validation_agent.validator_server"]
+    depends_on:
+      agent-migrate:
+        condition: service_completed_successfully
+      mock-erp:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9103/health', timeout=2)"]
+
+  reporting-mcp:
+    <<: *mcp-server
+    container_name: reporting-mcp
+    command: ["python", "-m", "app.reporting_agent.reporter_server"]
+    volumes:
+      - ./config:/config:ro
+      - ./data/reports:/data/reports
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9104/health', timeout=2)"]
+
+  indexing-mcp:
+    <<: *mcp-server
+    container_name: indexing-mcp
+    command: ["python", "-m", "app.indexing_agent.indexer_server"]
+    depends_on:
+      agent-migrate:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9105/health', timeout=2)"]
+
+  extraction-agent:
+    <<: *a2a-agent
+    container_name: extraction-agent
+    command: ["python", "-m", "app.extraction_agent.server"]
+    depends_on:
+      extraction-mcp:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8101/.well-known/agent-card.json', timeout=2)"]
+
+  translation-agent:
+    <<: *a2a-agent
+    container_name: translation-agent
+    command: ["python", "-m", "app.translation_agent.server"]
+    depends_on:
+      translation-mcp:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8102/.well-known/agent-card.json', timeout=2)"]
+
+  validation-agent:
+    <<: *a2a-agent
+    container_name: validation-agent
+    command: ["python", "-m", "app.validation_agent.server"]
+    depends_on:
+      validation-mcp:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8103/.well-known/agent-card.json', timeout=2)"]
+
+  reporting-agent:
+    <<: *a2a-agent
+    container_name: reporting-agent
+    command: ["python", "-m", "app.reporting_agent.server"]
+    depends_on:
+      reporting-mcp:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8104/.well-known/agent-card.json', timeout=2)"]
+
+  indexing-agent:
+    <<: *a2a-agent
+    container_name: indexing-agent
+    command: ["python", "-m", "app.indexing_agent.server"]
+    depends_on:
+      indexing-mcp:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8105/.well-known/agent-card.json', timeout=2)"]
+
+  rag-agent:
+    <<: *agent-base
+    container_name: rag-agent
+    command: ["python", "-m", "app.rag_agent.server"]
+    networks: [agent-net, invoice-net]
+    depends_on:
+      agent-migrate:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8106/.well-known/agent-card.json', timeout=2)"]
+
+  orchestrator-agent:
+    <<: *agent-base
+    container_name: orchestrator-agent
+    command: ["python", "-m", "app.orchestrator_agent.server"]
+    networks: [agent-net]
+    depends_on:
+      extraction-agent:
+        condition: service_healthy
+      translation-agent:
+        condition: service_healthy
+      validation-agent:
+        condition: service_healthy
+      reporting-agent:
+        condition: service_healthy
+      indexing-agent:
+        condition: service_healthy
+      rag-agent:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/.well-known/agent-card.json', timeout=2)"]
+
+  agent-api:
+    <<: *agent-base
+    container_name: agent-api
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    networks: [agent-net, invoice-net]
+    depends_on:
+      redis:
+        condition: service_healthy
+      orchestrator-agent:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-defaults
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+
+  invoice-monitor:
+    <<: *agent-base
+    container_name: invoice-monitor
+    command: ["python", "-m", "app.monitor"]
+    volumes:
+      - ./config:/config:ro
+      - ./data/incoming:/data/incoming
+      - ./data/output:/data/output
+    networks: [agent-net, invoice-net]
+    depends_on:
+      orchestrator-agent:
+        condition: service_healthy
+
+  streamlit-ui:
+    image: ai-invoice-auditor-streamlit-ui:1.0
+    build:
+      context: ./streamlit-ui
+      dockerfile: Dockerfile
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      AGENT_BASE_URL: http://agent-api:8000
+      INCOMING_DIR: /data/incoming
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./config:/config:ro
+      - ./data/incoming:/data/incoming
+    depends_on:
+      postgres:
+        condition: service_healthy
+      agent-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+    networks: [invoice-net]
+
+networks:
+  invoice-net:
+    driver: bridge
+  agent-net:
+    driver: bridge
+  mcp-net:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres_data:
+  qdrant_data:

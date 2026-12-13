@@ -1,0 +1,61 @@
+# Responsible AI (RAI) guardrail policy shared by the API gateway, the A2A
+# agents, and the MCP tool servers. Values here override the defaults in
+# agent/app/guardrails/policy.py; omitted keys keep their defaults.
+version: "1.0"
+enabled: true
+
+# Chat (API gateway -> orchestrator -> rag_agent).
+chat:
+  max_query_chars: 2000
+  block_prompt_injection: true
+  block_harmful_content: true
+  # Mask sensitive data typed by users before it reaches an LLM or storage.
+  redact_input_pii: true
+  # Mask sensitive data in answers and in returned conversation history.
+  redact_output_pii: true
+  refusal_message: >-
+    I can't help with that request. I can answer questions about audited
+    invoices, validation results, and general topics within acceptable use.
+  disclaimer: >-
+    AI-generated answer. It may be incomplete or inaccurate; verify it against
+    the source invoice and audit report before acting on it.
+
+# Optional Amazon Bedrock Guardrails screening of chat input and output.
+# Enabled when BEDROCK_GUARDRAIL_ID (and optionally BEDROCK_GUARDRAIL_VERSION)
+# is set in the environment.
+bedrock_guardrail:
+  # Block the request when the Bedrock guardrail cannot be reached.
+  fail_closed: true
+
+# Sensitive data types (see agent/app/guardrails/detectors.py):
+# credit_card, iban, ssn, aadhaar, pan, email, phone, secret.
+pii:
+  chat_redact_types: [credit_card, iban, ssn, aadhaar, secret]
+  log_redact_types: [credit_card, iban, ssn, aadhaar, email, secret]
+  index_redact_types: [credit_card, ssn, aadhaar, secret]
+
+# Invoice workflow (MCP tools) and human oversight.
+invoice:
+  screen_prompt_injection: true
+  # Below this language-detection confidence the run needs human review.
+  min_language_confidence: 0.80
+  # Share of numeric tokens of the source invoice that must survive translation.
+  min_numeric_fidelity: 0.85
+  # Invoices whose total_amount exceeds this value are never auto-approved.
+  # Set to null to disable.
+  human_review_amount_threshold: 50000
+  # Finding severities that prevent an automatic "approve" recommendation.
+  block_auto_approve_severities: [medium, high]
+
+# Deterministic limits on LLM agent behaviour.
+agents:
+  # Maximum MCP tool calls a specialist agent may make for one request.
+  max_tool_calls: 15
+  # Maximum characters of a string value returned by an MCP tool to an LLM.
+  max_tool_string_chars: 500
+
+# Additional regular expressions (case-insensitive). Built-in patterns stay active.
+prompt_injection:
+  extra_patterns: []
+harmful_content:
+  extra_patterns: {}
